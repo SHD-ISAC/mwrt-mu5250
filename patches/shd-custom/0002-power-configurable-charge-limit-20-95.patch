@@ -1,0 +1,945 @@
+--- a/native-screen/include/state.h
++++ b/native-screen/include/state.h
+@@ -205,10 +205,14 @@
+     int  bat_cap_mah;
+     int  bat_health_pct;
+     int  bat_cycles;
+-    int  chg_policy;        /* 0=100% full, 1=80% care, 2=40-60% bypass */
++    int  chg_policy;        /* 0=100% full, 1=limit care (default 80%), 2=direct bypass */
++    int  chg_limit;         /* 20..95, default 80 */
+     uint32_t chg_pol_pend_until;
+     int      chg_pol_pend_val;
+     uint32_t chg_pol_cmd_ms;
++    uint32_t chg_lim_pend_until;
++    int      chg_lim_pend_val;
++    uint32_t chg_lim_cmd_ms;
+     int  chg_suspend;
+     int  temp_cpu, temp_mdm, temp_bat;
+ 
+@@ -459,6 +463,7 @@
+ void state_act_refresh_ambr(u60_state_t *s, uint32_t now_ms);
+ void state_act_chg_suspend_toggle(u60_state_t *s);
+ void state_act_chg_policy_set(u60_state_t *s, int pol, uint32_t now_ms);
++void state_act_chg_limit_set(u60_state_t *s, int limit, int activate_policy, uint32_t now_ms);
+ int  state_act_rev_chg_set(u60_state_t *s, int mode, uint32_t now_ms);
+ void state_act_data_toggle(u60_state_t *s, int enable, uint32_t now_ms);
+ void state_act_airplane_toggle(u60_state_t *s, int enable, uint32_t now_ms);
+--- a/native-screen/src/state.c
++++ b/native-screen/src/state.c
+@@ -337,6 +337,7 @@
+     s->bat_pct = 100;
+     s->bat_cap_mah = 10000;
+     s->bat_health_pct = 100;
++    s->chg_limit = 80;
+     seed_recent_day_labels(s);
+     s->theme_idx = 0;
+     s->brightness = 65;
+@@ -1385,6 +1386,23 @@
+             }
+             s->chg_suspend = (s->chg_policy == 2);
+         }
++        {
++            int live_lim = (int)read_sysfs_long("/data/openwrt-custom/state/charge_limit", 80);
++            live_lim = (int)json_get_int(js, "chg_limit", live_lim);
++            if (live_lim < 20) live_lim = 20;
++            if (live_lim > 95) live_lim = 95;
++            if (ms_before(now_ms, s->chg_lim_pend_until)) {
++                if ((now_ms - s->chg_lim_cmd_ms) >= 1200 && live_lim == s->chg_lim_pend_val) {
++                    s->chg_lim_pend_until = 0;
++                    s->chg_limit = live_lim;
++                } else {
++                    s->chg_limit = s->chg_lim_pend_val;
++                }
++            } else {
++                s->chg_lim_pend_until = 0;
++                s->chg_limit = live_lim;
++            }
++        }
+         json_get(js, "power_mode", s->power_mode, sizeof(s->power_mode));
+         if (ms_before(now_ms, s->chg_pol_pend_until) && s->chg_policy == 2 && s->plugged && !s->otg_out) {
+             s->charging = 0;
+@@ -1742,6 +1760,12 @@
+     long qcom_rchg = read_sysfs_long("/sys/class/qcom-battery/restrict_chg", 0);
+     long qcom_rcur = read_sysfs_long("/sys/class/qcom-battery/restrict_cur", 1000000);
+     int  hw_zero_bp = (qcom_rchg > 0 && qcom_rcur <= 0);
++    if (!ms_before(now_ms, s->chg_lim_pend_until)) {
++        long saved_lim = read_sysfs_long("/data/openwrt-custom/state/charge_limit", 80);
++        if (saved_lim < 20) saved_lim = 20;
++        if (saved_lim > 95) saved_lim = 95;
++        s->chg_limit = (int)saved_lim;
++    }
+     if (!ms_before(now_ms, s->chg_pol_pend_until)) {
+         long saved_cp = read_sysfs_long("/data/openwrt-custom/state/charge_policy", -1);
+         if (saved_cp >= 0 && saved_cp <= 2)
+@@ -1774,7 +1798,10 @@
+             if (usb_in && !s->otg_out) {
+                 if (s->chg_policy == 2 || hw_zero_bp) {
+                     if (cur_ma <= 45 || ms_before(now_ms, s->chg_pol_pend_until)) hold_bypass = 1;
+-                } else if (s->chg_policy == 1 || zte_cm == 2) {
++                } else if (s->chg_policy == 1) {
++                    int lim = (s->chg_limit >= 20 && s->chg_limit <= 95) ? s->chg_limit : 80;
++                    if (s->bat_pct >= lim && (st_mbb == 3 || ev_chg == 4 || cur_ma <= 45)) hold_bypass = 1;
++                } else if (zte_cm == 2) {
+                     if (s->bat_pct >= 80 && (st_mbb == 3 || ev_chg == 4 || cur_ma <= 45)) hold_bypass = 1;
+                 } else if (s->bat_pct >= 100 && (live_full || st_mbb == 3 || cur_ma <= 45)) {
+                     hold_bypass = 1;
+@@ -2487,6 +2514,35 @@
+     run_bg(cmd);
+ }
+ 
++void state_act_chg_limit_set(u60_state_t *s, int limit, int activate_policy, uint32_t now_ms)
++{
++    if (!s) return;
++    if (limit < 20) limit = 20;
++    if (limit > 95) limit = 95;
++    s->chg_limit = limit;
++    if (activate_policy) {
++        s->chg_policy = 1;
++        s->chg_suspend = 0;
++        if (s->plugged && !s->otg_out && s->bat_pct >= limit) {
++            s->charging = 0;
++            snprintf(s->power_mode, sizeof(s->power_mode), "direct");
++        }
++    }
++    if (now_ms > 0) {
++        s->chg_lim_pend_val = limit;
++        s->chg_lim_cmd_ms = now_ms;
++        s->chg_lim_pend_until = ms_deadline(now_ms, 3000);
++        if (activate_policy) {
++            s->chg_pol_pend_val = 1;
++            s->chg_pol_cmd_ms = now_ms;
++            s->chg_pol_pend_until = ms_deadline(now_ms, 3000);
++        }
++    }
++    char cmd[128];
++    snprintf(cmd, sizeof(cmd), "/usr/bin/u60-ctl charge-limit %d%s", limit, activate_policy ? " 1" : "");
++    run_bg(cmd);
++}
++
+ int state_act_rev_chg_set(u60_state_t *s, int mode, uint32_t now_ms)
+ {
+     if (!s) return 0;
+--- a/native-screen/src/ui_main.c
++++ b/native-screen/src/ui_main.c
+@@ -137,6 +137,8 @@
+     ACT_SMS_TOGGLE_READ,
+     ACT_CHG_SUSPEND,
+     ACT_CHG_POLICY_SET,
++    ACT_CHG_LIMIT_STEP,
++    ACT_CHG_LIMIT_SET,
+     ACT_MOB_RECONNECT,
+     ACT_SIM_SET,
+     ACT_LOCK_TOGGLE,
+@@ -3822,11 +3824,19 @@
+     gfx_glass_card(g, 164, 158, 146, 50, 14, 0);
+     gfx_icon_badge(g, 174, 169, 28, RGB(38, 156, 101), ICON_LEAF);
+     gfx_text_vcenter(g, FONT_UI, 14, 210, 174, "电池与供电", th->txt_main, 255, ALIGN_LEFT);
+-    gfx_text_vcenter(g, FONT_UI, 12, 210, 193,
+-                     (s->rev_chg_mode > 0) ? "反向供电已开" :
+-                     ((s->chg_policy == 2) ? "旁路直供已开" :
+-                     ((s->chg_policy == 1) ? "80% 充电保护" : "100% 标准满充")),
+-                     th->txt_muted, 255, ALIGN_LEFT);
++    {
++        char cp_sub[32];
++        const char *cp_sub_ptr = cp_sub;
++        if (s->rev_chg_mode > 0) cp_sub_ptr = "反向供电已开";
++        else if (s->chg_policy == 2) cp_sub_ptr = "旁路直供已开";
++        else if (s->chg_policy == 1) {
++            int clim_s = (s->chg_limit >= 20 && s->chg_limit <= 95) ? s->chg_limit : 80;
++            snprintf(cp_sub, sizeof(cp_sub), "%d%% 充电保护", clim_s);
++        } else {
++            cp_sub_ptr = "100% 标准满充";
++        }
++        gfx_text_vcenter(g, FONT_UI, 12, 210, 193, cp_sub_ptr, th->txt_muted, 255, ALIGN_LEFT);
++    }
+     gfx_hit_add(g, 164, 158, 146, 50, ACT_OPEN_SUB, SUB_BATTERY);
+ 
+     /* Row 3: 速率单位 & 电源管理 (y=214, h=44) */
+@@ -4750,15 +4760,21 @@
+     int pkind = power_mode_kind(s);
+     int rcm = (s->rev_chg_mode >= 0 && s->rev_chg_mode <= 2) ? s->rev_chg_mode : 0;
+     int cpol = (s->chg_policy >= 0 && s->chg_policy <= 2) ? s->chg_policy : (s->chg_suspend ? 2 : 0);
++    int clim = (s->chg_limit >= 20 && s->chg_limit <= 95) ? s->chg_limit : 80;
+ 
+-    /* 1. 3-Mode Charging Policy Card (100% 满充 / 80% 保护 / 旁路直供) */
+-    gfx_glass_card(g, 10, y, 300, 92, 16, cpol > 0);
++    /* 1. 3-Mode Charging Policy + Adjustable Upper Limit Card */
++    gfx_glass_card(g, 10, y, 300, 128, 16, cpol > 0);
+     gfx_text_vcenter(g, FONT_UI, 14, 22, y + 18, "充电保护策略", th->txt_main, 255, ALIGN_LEFT);
+-    const char *cp_tag = (cpol == 2) ? "旁路直供" : ((cpol == 1) ? "80% 保护" : "100% 满充");
+-    gfx_col_t cp_tcol  = (cpol == 2) ? RGB(251, 191, 36) : ((cpol == 1) ? RGB(52, 211, 153) : RGB(96, 165, 250));
++    char cp_tag[24];
++    if (cpol == 2) snprintf(cp_tag, sizeof(cp_tag), "旁路直供");
++    else if (cpol == 1) snprintf(cp_tag, sizeof(cp_tag), "%d%% 保护", clim);
++    else snprintf(cp_tag, sizeof(cp_tag), "100%% 满充");
++    gfx_col_t cp_tcol = (cpol == 2) ? RGB(251, 191, 36) : ((cpol == 1) ? RGB(52, 211, 153) : RGB(96, 165, 250));
+     gfx_text_vcenter(g, FONT_UI, 11, 298, y + 18, cp_tag, cp_tcol, 245, ALIGN_RIGHT);
+ 
+-    static const char *const cp_lbls[3] = { "100% 满充", "80% 保护", "旁路直供" };
++    char care_lbl[20];
++    snprintf(care_lbl, sizeof(care_lbl), "%d%% 保护", clim);
++    const char *cp_lbls[3] = { "100% 满充", care_lbl, "旁路直供" };
+     for (int i = 0; i < 3; i++) {
+         int bx = 20 + i * 95;
+         int sel = (cpol == i);
+@@ -4771,11 +4787,37 @@
+                          sel ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
+         gfx_hit_add(g, bx, y + 32, 90, 32, ACT_CHG_POLICY_SET, i);
+     }
+-    const char *cp_desc = (cpol == 2) ? "启用硬件级旁路直供，立即停止电池充电并由 USB 供电" :
+-                          ((cpol == 1) ? "充至或回落至 80% 后转旁路直供，兼顾续航与寿命" :
+-                                         "充至 100% 满电并维持直供（关闭 16h 自动降电）");
+-    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 76, cp_desc, th->txt_muted, 235, ALIGN_LEFT);
+-    y += 98;
++    static const int cp_presets[3] = { 50, 60, 80 };
++    for (int i = 0; i < 3; i++) {
++        int px = 20 + i * 46;
++        int psel = (clim == cp_presets[i]);
++        char plbl[12];
++        snprintf(plbl, sizeof(plbl), "%d%%", cp_presets[i]);
++        gfx_round_rect(g, px, y + 68, 42, 26, 8,
++                       psel ? RGB(16, 185, 129) : RGB(255, 255, 255),
++                       psel ? 175 : 18,
++                       RGB(255, 255, 255), psel ? 55 : 26);
++        gfx_text_vcenter(g, FONT_NUM, 12, px + 21, y + 81, plbl,
++                         psel ? RGB(255, 255, 255) : th->txt_sub, 255, ALIGN_CENTER);
++        gfx_hit_add(g, px, y + 66, 42, 30, ACT_CHG_LIMIT_SET, cp_presets[i]);
++    }
++    gfx_round_rect(g, 166, y + 68, 38, 26, 8, RGB(255, 255, 255), 22, RGB(255, 255, 255), 32);
++    gfx_text_vcenter(g, FONT_NUM, 12, 185, y + 81, "-5%", th->txt_main, 255, ALIGN_CENTER);
++    gfx_hit_add(g, 164, y + 66, 42, 30, ACT_CHG_LIMIT_STEP, -5);
++    char cur_lim_s[12];
++    snprintf(cur_lim_s, sizeof(cur_lim_s), "%d%%", clim);
++    gfx_round_rect(g, 208, y + 68, 46, 26, 8, RGB(15, 23, 42), 140, RGB(52, 211, 153), 120);
++    gfx_text_vcenter(g, FONT_NUM, 12, 231, y + 81, cur_lim_s, RGB(52, 211, 153), 255, ALIGN_CENTER);
++    gfx_round_rect(g, 258, y + 68, 38, 26, 8, RGB(255, 255, 255), 22, RGB(255, 255, 255), 32);
++    gfx_text_vcenter(g, FONT_NUM, 12, 277, y + 81, "+5%", th->txt_main, 255, ALIGN_CENTER);
++    gfx_hit_add(g, 256, y + 66, 42, 30, ACT_CHG_LIMIT_STEP, 5);
++
++    char cp_desc[96];
++    if (cpol == 2) snprintf(cp_desc, sizeof(cp_desc), "启用硬件级旁路直供，立即停止电池充电并由 USB 供电");
++    else if (cpol == 1) snprintf(cp_desc, sizeof(cp_desc), "上限设于 %d%% · 达到上限后切入 USB 旁路直供保电", clim);
++    else snprintf(cp_desc, sizeof(cp_desc), "充至 100%% 满电并维持直供（关闭 16h 自动降电）");
++    gfx_text_vcenter(g, FONT_UI, 11, 22, y + 111, cp_desc, th->txt_muted, 235, ALIGN_LEFT);
++    y += 134;
+ 
+     /* 2. 3-Mode Reverse Power Supply Card (关闭 / 供电+供网 / 18W 快充) */
+     gfx_glass_card(g, 10, y, 300, 92, 16, rcm > 0);
+@@ -4819,9 +4861,11 @@
+         "电池温度"
+     };
+     char vals[5][56];
+-    const char *direct_zh = (cpol == 2) ? "旁路直供" :
+-                            ((cpol == 1) ? "旁路直供 (80%)" :
+-                            ((s->bat_pct >= 100) ? "满电直供" : "旁路直供"));
++    char direct_zh[40];
++    if (cpol == 2) snprintf(direct_zh, sizeof(direct_zh), "旁路直供");
++    else if (cpol == 1) snprintf(direct_zh, sizeof(direct_zh), "旁路直供 (%d%%)", clim);
++    else if (s->bat_pct >= 100) snprintf(direct_zh, sizeof(direct_zh), "满电直供");
++    else snprintf(direct_zh, sizeof(direct_zh), "旁路直供");
+     const char *st_zh = (pkind == 3) ? ((rcm == 2) ? "18W 快充供电" : "反向供电 (OTG)") :
+                         ((pkind == 2) ? direct_zh :
+                         ((pkind == 1) ? "正在充电" : "电池供电"));
+@@ -7050,11 +7094,37 @@
+         state_act_chg_suspend_toggle(s);
+         show_toast(nv, s->chg_suspend ? "已开启硬件旁路直供（停止电池充电）" : "已切换至 100% 标准满充", now_ms);
+         break;
+-    case ACT_CHG_POLICY_SET:
++    case ACT_CHG_POLICY_SET: {
++        int clim_t = (s->chg_limit >= 20 && s->chg_limit <= 95) ? s->chg_limit : 80;
++        char tbuf[64];
+         state_act_chg_policy_set(s, param, now_ms);
+-        show_toast(nv, (param == 2) ? "已开启硬件旁路直供（停止电池充电）" :
+-                       ((param == 1) ? "已启用 80% 充电保护" : "已切换至 100% 标准满充"), now_ms);
++        if (param == 2) snprintf(tbuf, sizeof(tbuf), "已开启硬件旁路直供（停止电池充电）");
++        else if (param == 1) snprintf(tbuf, sizeof(tbuf), "已启用 %d%% 充电保护", clim_t);
++        else snprintf(tbuf, sizeof(tbuf), "已切换至 100%% 标准满充");
++        show_toast(nv, tbuf, now_ms);
++        break;
++    }
++    case ACT_CHG_LIMIT_STEP: {
++        int cur = (s->chg_limit >= 20 && s->chg_limit <= 95) ? s->chg_limit : 80;
++        int next = cur + param;
++        if (next < 20) next = 20;
++        if (next > 95) next = 95;
++        char tbuf[48];
++        state_act_chg_limit_set(s, next, 1, now_ms);
++        snprintf(tbuf, sizeof(tbuf), "已启用 %d%% 充电上限保护", next);
++        show_toast(nv, tbuf, now_ms);
++        break;
++    }
++    case ACT_CHG_LIMIT_SET: {
++        int next = param;
++        if (next < 20) next = 20;
++        if (next > 95) next = 95;
++        char tbuf[48];
++        state_act_chg_limit_set(s, next, 1, now_ms);
++        snprintf(tbuf, sizeof(tbuf), "已启用 %d%% 充电上限保护", next);
++        show_toast(nv, tbuf, now_ms);
+         break;
++    }
+     case ACT_MOB_RECONNECT:
+         if (s->airplane_mode) {
+             show_toast(nv, "请先关闭飞行模式", now_ms);
+--- a/rootfs-overlay/usr/bin/u60-ctl
++++ b/rootfs-overlay/usr/bin/u60-ctl
+@@ -1090,9 +1090,22 @@
+ 	return rec;
+ }
+ 
++function clamp_chg_limit(raw) {
++	let v = int(trim('' + (raw ?? '80')), 10);
++	if (v < 20) v = 20;
++	if (v > 95) v = 95;
++	return v;
++}
++
++function get_saved_chg_limit() {
++	let raw = fs.readfile('/data/openwrt-custom/state/charge_limit');
++	if (raw != null && trim(raw) != '') return clamp_chg_limit(raw);
++	return 80;
++}
++
+ function parse_chg_policy_val(raw) {
+ 	let s = lc(trim('' + (raw ?? '0')));
+-	if (s == '1' || s == '80' || s == 'care' || s == 'care80') return 1;
++	if (s == '1' || s == '80' || s == 'care' || s == 'care80' || s == 'limit') return 1;
+ 	if (s == '2' || s == 'bypass' || s == 'direct' || s == 'suspend') return 2;
+ 	return 0;
+ }
+@@ -1107,12 +1120,13 @@
+ 	return (lim > 0) ? 2 : 0;
+ }
+ 
+-function apply_chg_policy_hw(pol) {
++function apply_chg_policy_hw(pol, lim_arg) {
+ 	let cust_p = '/sys/class/power/zte_power/battery_zte/customer_mode';
+ 	let uip_p  = '/sys/class/power/zte_power/battery_zte/ui_chg_policy_mode';
+ 	let lim_p  = '/sys/class/power_supply/battery/charge_control_limit';
+ 	let rchg_p = '/sys/class/qcom-battery/restrict_chg';
+ 	let rcur_p = '/sys/class/qcom-battery/restrict_cur';
++	let chg_lim = clamp_chg_limit(lim_arg ?? get_saved_chg_limit());
+ 	if (fs.access(lim_p)) fs.writefile(lim_p, '0\n');
+ 
+ 	if (pol == 2) {
+@@ -1134,10 +1148,32 @@
+ 	}
+ 
+ 	if (pol == 1) {
++		// On mainline Linux 7.3.9 (mu5250_power.c), customer_mode is a memory stub only;
++		// real hardware current cutoff is restrict_chg=1 + restrict_cur=0.
+ 		let has_zte_fg = fs.access('/sys/class/power/zte_power/battery_zte/fake_ratio');
+ 		let cap = int(trim(fs.readfile('/sys/class/power_supply/battery/capacity') || fs.readfile('/data/openwrt-custom/state/last_battery_pct') || '100'), 10);
++		if (has_zte_fg && chg_lim == 80) {
++			if (fs.access(rchg_p) && fs.access(rcur_p)) {
++				if (cap == 80) {
++					fs.writefile(rcur_p, '0\n');
++					fs.writefile(rchg_p, '1\n');
++				} else {
++					fs.writefile(rchg_p, '0\n');
++					fs.writefile(rcur_p, '1000000\n');
++				}
++			}
++			if (fs.access(uip_p) && int(trim(fs.readfile(uip_p) || '0'), 10) != 0)
++				fs.writefile(uip_p, '0\n');
++			if (!fs.access(cust_p)) return false;
++			if (int(trim(fs.readfile(cust_p) || '1'), 10) != 2) {
++				fs.writefile(cust_p, '2 960\n');
++				fs.writefile(cust_p, '1 1\n');
++				fs.writefile(cust_p, '2\n');
++			}
++			return true;
++		}
+ 		if (fs.access(rchg_p) && fs.access(rcur_p)) {
+-			if (has_zte_fg ? (cap == 80) : (cap >= 80)) {
++			if (cap >= chg_lim) {
+ 				fs.writefile(rcur_p, '0\n');
+ 				fs.writefile(rchg_p, '1\n');
+ 			} else {
+@@ -1147,13 +1183,10 @@
+ 		}
+ 		if (fs.access(uip_p) && int(trim(fs.readfile(uip_p) || '0'), 10) != 0)
+ 			fs.writefile(uip_p, '0\n');
+-		if (!fs.access(cust_p)) return false;
+-		if (int(trim(fs.readfile(cust_p) || '1'), 10) != 2) {
+-			fs.writefile(cust_p, '2 960\n');
+-			fs.writefile(cust_p, '1 1\n');
+-			fs.writefile(cust_p, '2\n');
+-		}
+-		return true;
++		if (!fs.access(cust_p)) return (fs.access(rchg_p) && fs.access(rcur_p));
++		fs.writefile(cust_p, '2 960\n');
++		fs.writefile(cust_p, '1 1\n');
++		return fs.writefile(cust_p, '2 35000\n') != null;
+ 	}
+ 
+ 	if (fs.access(rchg_p)) fs.writefile(rchg_p, '0\n');
+@@ -3141,6 +3174,7 @@
+ 	let sub = lc(trim('' + (ARGV[1] ?? 'status')));
+ 	if (sub == 'status' || sub == 'get') {
+ 		let pol  = get_saved_chg_policy();
++		let lim  = get_saved_chg_limit();
+ 		let cm   = int(trim(fs.readfile('/sys/class/power/zte_power/battery_zte/customer_mode') || '1'), 10);
+ 		let up   = int(trim(fs.readfile('/sys/class/power/zte_power/battery_zte/ui_chg_policy_mode') || '0'), 10);
+ 		let rchg = int(trim(fs.readfile('/sys/class/qcom-battery/restrict_chg') || '0'), 10);
+@@ -3149,6 +3183,8 @@
+ 			ok: true,
+ 			chg_policy: pol,
+ 			charge_policy: pol,
++			chg_limit: lim,
++			charge_limit: lim,
+ 			chg_suspend: (pol == 2),
+ 			charge_suspend: (pol == 2),
+ 			zte_customer_mode: cm,
+@@ -3158,14 +3194,51 @@
+ 		}));
+ 	} else {
+ 		let pol = parse_chg_policy_val(sub);
++		let lim = get_saved_chg_limit();
+ 		fs.mkdir('/data/openwrt-custom/state');
+ 		let saved = fs.writefile('/data/openwrt-custom/state/charge_policy', `${pol}\n`) != null;
+-		let hw_ok = apply_chg_policy_hw(pol);
++		let hw_ok = apply_chg_policy_hw(pol, lim);
+ 		trigger_slow_refresh();
+ 		print(sprintf('%J\n', {
+ 			ok: saved && hw_ok,
++			chg_policy: pol,
++			charge_policy: pol,
++			chg_limit: lim,
++			charge_limit: lim,
++			chg_suspend: (pol == 2),
++			charge_suspend: (pol == 2)
++		}));
++	}
++} else if (cmd == 'charge-limit') {
++	let sub = lc(trim('' + (ARGV[1] ?? 'status')));
++	if (sub == 'status' || sub == 'get') {
++		let pol = get_saved_chg_policy();
++		let lim = get_saved_chg_limit();
++		print(sprintf('%J\n', {
++			ok: true,
++			chg_policy: pol,
++			charge_policy: pol,
++			chg_limit: lim,
++			charge_limit: lim,
++			chg_suspend: (pol == 2),
++			charge_suspend: (pol == 2)
++		}));
++	} else {
++		let lim = clamp_chg_limit(sub);
++		let en_arg = lc(trim('' + (ARGV[2] ?? '0')));
++		let activate = (en_arg == '1' || en_arg == 'true' || en_arg == 'enable');
++		fs.mkdir('/data/openwrt-custom/state');
++		let saved_lim = fs.writefile('/data/openwrt-custom/state/charge_limit', `${lim}\n`) != null;
++		let pol = activate ? 1 : get_saved_chg_policy();
++		let saved_pol = activate ? (fs.writefile('/data/openwrt-custom/state/charge_policy', '1\n') != null) : true;
++		let hw_ok = apply_chg_policy_hw(pol, lim);
++		trigger_slow_refresh();
++		print(sprintf('%J\n', {
++			ok: saved_lim && saved_pol && hw_ok,
+ 			chg_policy: pol,
+ 			charge_policy: pol,
++			chg_limit: lim,
++			charge_limit: lim,
+ 			chg_suspend: (pol == 2),
+ 			charge_suspend: (pol == 2)
+ 		}));
+@@ -3173,14 +3246,17 @@
+ } else if (cmd == 'charge-suspend') {
+ 	let en = (ARGV[1] == '1' || ARGV[1] == 'true');
+ 	let pol = en ? 2 : 0;
++	let lim = get_saved_chg_limit();
+ 	fs.mkdir('/data/openwrt-custom/state');
+ 	let saved = fs.writefile('/data/openwrt-custom/state/charge_policy', `${pol}\n`) != null;
+-	let hw_ok = apply_chg_policy_hw(pol);
++	let hw_ok = apply_chg_policy_hw(pol, lim);
+ 	trigger_slow_refresh();
+ 	print(sprintf('%J\n', {
+ 		ok: saved && hw_ok,
+ 		chg_policy: pol,
+ 		charge_policy: pol,
++		chg_limit: lim,
++		charge_limit: lim,
+ 		chg_suspend: en,
+ 		charge_suspend: en
+ 	}));
+--- a/rootfs-overlay/usr/sbin/u60-modemd
++++ b/rootfs-overlay/usr/sbin/u60-modemd
+@@ -1928,6 +1928,10 @@
+ const REV_CHG_FILE = '/tmp/u60-rev-chg.mode';
+ const PB_ONLINE_SYSFS = '/sys/class/power/zte_power/powerbank_zte/online_mbb';
+ const CHG_POLICY_FILE = '/data/openwrt-custom/state/charge_policy';
++const CHG_LIMIT_FILE  = '/data/openwrt-custom/state/charge_limit';
++const CHG_LIMIT_MIN   = 20;
++const CHG_LIMIT_MAX   = 95;
++const CHG_LIMIT_DEF   = 80;
+ const ZTE_CUST_MODE_SYSFS = '/sys/class/power/zte_power/battery_zte/customer_mode';
+ const ZTE_UI_POL_SYSFS = '/sys/class/power/zte_power/battery_zte/ui_chg_policy_mode';
+ const ZTE_FAKE_RATIO_SYSFS = '/sys/class/power/zte_power/battery_zte/fake_ratio';
+@@ -1954,10 +1958,25 @@
+ }
+ 
+ let g_applied_chg_pol = -1;
++let g_applied_chg_lim = -1;
+ let g_last_chg_apply_s = 0;
+ let g_last_lcm_ext_s = 0;
+ let g_prev_chg_usb_on = null;
+ 
++function clamp_chg_limit(v) {
++	v = int(v);
++	if (v < CHG_LIMIT_MIN) return CHG_LIMIT_MIN;
++	if (v > CHG_LIMIT_MAX) return CHG_LIMIT_MAX;
++	return v;
++}
++
++function get_chg_limit() {
++	let raw = fs.readfile(CHG_LIMIT_FILE);
++	if (raw != null && trim(raw) != '')
++		return clamp_chg_limit(trim(raw));
++	return CHG_LIMIT_DEF;
++}
++
+ function get_chg_policy() {
+ 	let raw = fs.readfile(CHG_POLICY_FILE);
+ 	if (raw != null) {
+@@ -1969,7 +1988,8 @@
+ 	return (read_num(QCOM_CHG_LIM_SYSFS, 0) > 0) ? 2 : 0;
+ }
+ 
+-function apply_chg_policy_sysfs(pol, bat_pct) {
++function apply_chg_policy_sysfs(pol, bat_pct, chg_lim, force_rearm) {
++	let lim = clamp_chg_limit(chg_lim ?? get_chg_limit());
+ 	if (fs.access(QCOM_CHG_LIM_SYSFS) && read_num(QCOM_CHG_LIM_SYSFS, 0) != 0)
+ 		fs.writefile(QCOM_CHG_LIM_SYSFS, '0\n');
+ 	if (pol == 2) {
+@@ -1988,11 +2008,31 @@
+ 	}
+ 	if (pol == 1) {
+ 		let has_zte_fg = fs.access(ZTE_FAKE_RATIO_SYSFS);
++		if (has_zte_fg && lim == 80) {
++			if (fs.access(QCOM_RCHG_SYSFS) && fs.access(QCOM_RCUR_SYSFS)) {
++				if (bat_pct == 80) {
++					if (read_num(QCOM_RCUR_SYSFS, 1000000) != 0) fs.writefile(QCOM_RCUR_SYSFS, '0\n');
++					if (read_num(QCOM_RCHG_SYSFS, 0) != 1) fs.writefile(QCOM_RCHG_SYSFS, '1\n');
++				} else if (bat_pct <= 78 || bat_pct > 80) {
++					if (read_num(QCOM_RCHG_SYSFS, 0) != 0) fs.writefile(QCOM_RCHG_SYSFS, '0\n');
++					if (read_num(QCOM_RCUR_SYSFS, 1000000) <= 0) fs.writefile(QCOM_RCUR_SYSFS, '1000000\n');
++				}
++			}
++			if (fs.access(ZTE_UI_POL_SYSFS) && read_num(ZTE_UI_POL_SYSFS, 0) != 0)
++				fs.writefile(ZTE_UI_POL_SYSFS, '0\n');
++			if (!fs.access(ZTE_CUST_MODE_SYSFS)) return;
++			if (read_num(ZTE_CUST_MODE_SYSFS, 1) != 2) {
++				fs.writefile(ZTE_CUST_MODE_SYSFS, '2 960\n');
++				fs.writefile(ZTE_CUST_MODE_SYSFS, '1 1\n');
++				fs.writefile(ZTE_CUST_MODE_SYSFS, '2\n');
++			}
++			return;
++		}
+ 		if (fs.access(QCOM_RCHG_SYSFS) && fs.access(QCOM_RCUR_SYSFS)) {
+-			if (has_zte_fg ? (bat_pct == 80) : (bat_pct >= 80)) {
++			if (bat_pct >= lim) {
+ 				if (read_num(QCOM_RCUR_SYSFS, 1000000) != 0) fs.writefile(QCOM_RCUR_SYSFS, '0\n');
+ 				if (read_num(QCOM_RCHG_SYSFS, 0) != 1) fs.writefile(QCOM_RCHG_SYSFS, '1\n');
+-			} else if (bat_pct <= 78 || (has_zte_fg && bat_pct > 80)) {
++			} else if (bat_pct <= (lim - 2) || force_rearm) {
+ 				if (read_num(QCOM_RCHG_SYSFS, 0) != 0) fs.writefile(QCOM_RCHG_SYSFS, '0\n');
+ 				if (read_num(QCOM_RCUR_SYSFS, 1000000) <= 0) fs.writefile(QCOM_RCUR_SYSFS, '1000000\n');
+ 			}
+@@ -2000,10 +2040,10 @@
+ 		if (fs.access(ZTE_UI_POL_SYSFS) && read_num(ZTE_UI_POL_SYSFS, 0) != 0)
+ 			fs.writefile(ZTE_UI_POL_SYSFS, '0\n');
+ 		if (!fs.access(ZTE_CUST_MODE_SYSFS)) return;
+-		if (read_num(ZTE_CUST_MODE_SYSFS, 1) != 2) {
++		if (read_num(ZTE_CUST_MODE_SYSFS, 1) != 1 || force_rearm) {
+ 			fs.writefile(ZTE_CUST_MODE_SYSFS, '2 960\n');
+ 			fs.writefile(ZTE_CUST_MODE_SYSFS, '1 1\n');
+-			fs.writefile(ZTE_CUST_MODE_SYSFS, '2\n');
++			fs.writefile(ZTE_CUST_MODE_SYSFS, '2 35000\n');
+ 		}
+ 		return;
+ 	}
+@@ -3283,6 +3323,7 @@
+ 	                 pb_evt_now ||
+ 	                 pb_active;
+ 	let chg_pol    = get_chg_policy();
++	let chg_lim    = get_chg_limit();
+ 	let zte_cust   = read_num(ZTE_CUST_MODE_SYSFS, 1);
+ 	let zte_uipol  = read_num(ZTE_UI_POL_SYSFS, 0);
+ 	let qcom_lim   = read_num(QCOM_CHG_LIM_SYSFS, 0);
+@@ -3290,32 +3331,43 @@
+ 	let qcom_rcur  = read_num(QCOM_RCUR_SYSFS, 1000000);
+ 
+ 	if (ARGV[0] != '--once' && ARGV[0] != '--sms-now' && !g_usb_peer_no_sink_chg) {
++		let has_zte_fg = fs.access(ZTE_FAKE_RATIO_SYSFS);
+ 		let usb_in_now = usb_on && !otg_out;
+ 		let usb_plug_edge = (g_prev_chg_usb_on === false && usb_in_now);
+ 		g_prev_chg_usb_on = usb_in_now;
+-		let need_pol_sync = (g_applied_chg_pol != chg_pol) || (qcom_lim > 0);
++		let lim_changed = (chg_pol == 1 && g_applied_chg_lim != chg_lim);
++		let pol_changed = (g_applied_chg_pol != chg_pol);
++		let need_pol_sync = pol_changed || lim_changed || (qcom_lim > 0);
+ 		if (chg_pol == 0) {
+ 			if (qcom_rchg != 0 || zte_uipol != 0 || zte_cust != 1 || usb_plug_edge ||
+ 			    (usb_in_now && bat_pct < 99 && bat_st == 'Discharging' && i_ma < -100) ||
+ 			    (usb_in_now && (g_last_lcm_ext_s <= 0 || (mono_s - g_last_lcm_ext_s) >= 21600 || mono_s < g_last_lcm_ext_s)))
+ 				need_pol_sync = true;
+ 		} else if (chg_pol == 1) {
+-			let has_zte_fg = fs.access(ZTE_FAKE_RATIO_SYSFS);
+-			if (zte_uipol != 0 || (usb_in_now && zte_cust != 2) ||
+-			    (usb_in_now && (has_zte_fg ? (bat_pct == 80) : (bat_pct >= 80)) && (qcom_rchg != 1 || qcom_rcur != 0)) ||
+-			    ((!usb_in_now || bat_pct <= 78 || (has_zte_fg && bat_pct > 80)) && qcom_rchg != 0))
+-				need_pol_sync = true;
++			if (has_zte_fg && chg_lim == 80) {
++				if (zte_uipol != 0 || (usb_in_now && zte_cust != 2) ||
++				    (usb_in_now && bat_pct == 80 && (qcom_rchg != 1 || qcom_rcur != 0)) ||
++				    ((!usb_in_now || bat_pct <= 78 || bat_pct > 80) && qcom_rchg != 0))
++					need_pol_sync = true;
++			} else {
++				if (zte_uipol != 0 || (usb_in_now && zte_cust != 1) || usb_plug_edge ||
++				    (usb_in_now && bat_pct >= chg_lim && (qcom_rchg != 1 || qcom_rcur != 0)) ||
++				    ((!usb_in_now || bat_pct <= (chg_lim - 2) || ((pol_changed || lim_changed) && bat_pct < chg_lim)) && qcom_rchg != 0) ||
++				    (usb_in_now && (g_last_lcm_ext_s <= 0 || (mono_s - g_last_lcm_ext_s) >= 21600 || mono_s < g_last_lcm_ext_s)))
++					need_pol_sync = true;
++			}
+ 		} else if (chg_pol == 2) {
+ 			if (qcom_rchg != 1 || qcom_rcur != 0 || zte_uipol != 0 || zte_cust != 1 || usb_plug_edge ||
+ 			    (usb_in_now && (g_last_lcm_ext_s <= 0 || (mono_s - g_last_lcm_ext_s) >= 21600 || mono_s < g_last_lcm_ext_s)))
+ 				need_pol_sync = true;
+ 		}
+-		if (need_pol_sync && (g_applied_chg_pol != chg_pol || usb_plug_edge || g_last_chg_apply_s <= 0 || (mono_s - g_last_chg_apply_s) >= 5 || mono_s < g_last_chg_apply_s)) {
+-			apply_chg_policy_sysfs(chg_pol, usb_in_now ? bat_pct : 0);
++		if (need_pol_sync && (pol_changed || lim_changed || usb_plug_edge || g_last_chg_apply_s <= 0 || (mono_s - g_last_chg_apply_s) >= 5 || mono_s < g_last_chg_apply_s)) {
++			apply_chg_policy_sysfs(chg_pol, usb_in_now ? bat_pct : 0, chg_lim, pol_changed || lim_changed);
+ 			g_applied_chg_pol = chg_pol;
++			g_applied_chg_lim = chg_lim;
+ 			g_last_chg_apply_s = mono_s;
+-			if (chg_pol == 0 || chg_pol == 2) g_last_lcm_ext_s = mono_s;
+-			zte_cust  = read_num(ZTE_CUST_MODE_SYSFS, (chg_pol == 1) ? 2 : 1);
++			if (chg_pol == 0 || chg_pol == 2 || (chg_pol == 1 && !(has_zte_fg && chg_lim == 80))) g_last_lcm_ext_s = mono_s;
++			zte_cust  = read_num(ZTE_CUST_MODE_SYSFS, (chg_pol == 1 && has_zte_fg && chg_lim == 80) ? 2 : 1);
+ 			zte_uipol = read_num(ZTE_UI_POL_SYSFS, 0);
+ 			qcom_rchg = read_num(QCOM_RCHG_SYSFS, 0);
+ 			qcom_rcur = read_num(QCOM_RCUR_SYSFS, 1000000);
+@@ -3336,7 +3388,10 @@
+ 		if (chg_pol == 2 || hw_zero_bp) {
+ 			if (i_ma <= 45)
+ 				zte_hold_bypass = true;
+-		} else if (chg_pol == 1 || zte_cust == 2) {
++		} else if (chg_pol == 1) {
++			if (bat_pct >= chg_lim && (st_mbb == 3 || ev_chg == 4 || i_ma <= 45))
++				zte_hold_bypass = true;
++		} else if (zte_cust == 2) {
+ 			if (bat_pct >= 80 && (st_mbb == 3 || ev_chg == 4 || i_ma <= 45))
+ 				zte_hold_bypass = true;
+ 		} else if (bat_pct >= 100 && (bat_st == 'Full' || bat_st == 'Not charging' || st_mbb == 3 || i_ma <= 45)) {
+@@ -3353,7 +3408,8 @@
+ 	} else if (ext_usb_in && (zte_hold_bypass || bat_st == 'Full' || bat_st == 'Not charging')) {
+ 		p_mode = 'direct';
+ 		if (chg_pol == 2) bat_st = 'Direct Bypass';
+-		else if (chg_pol == 1 || zte_cust == 2) bat_st = 'Protected (80%)';
++		else if (chg_pol == 1) bat_st = sprintf('Protected (%d%%)', chg_lim);
++		else if (zte_cust == 2) bat_st = 'Protected (80%)';
+ 		else if (bat_pct >= 100) bat_st = 'Full';
+ 	} else if (ext_usb_in && (bat_st == 'Charging' || i_ma > 45 || (bat_pct < 100 && !chg_susp && bat_st != 'Discharging'))) {
+ 		p_mode = 'charging';
+@@ -3778,6 +3834,7 @@
+ 		otg_out,
+ 		rev_chg_mode,
+ 		chg_policy: chg_pol,
++		chg_limit: chg_lim,
+ 		voltage_mv: v_mv,
+ 		power_w: p_w,
+ 		temp_cpu_c: t_cpu,
+@@ -3891,6 +3948,8 @@
+ 			reverse_charge_mode: rev_chg_mode,
+ 			chg_policy: chg_pol,
+ 			charge_policy: chg_pol,
++			chg_limit: chg_lim,
++			charge_limit: chg_lim,
+ 			zte_customer_mode: zte_cust,
+ 			zte_ui_policy: zte_uipol,
+ 			qcom_restrict_chg: qcom_rchg,
+--- a/rootfs-overlay/www/cgi-bin/u60-api
++++ b/rootfs-overlay/www/cgi-bin/u60-api
+@@ -441,7 +441,13 @@
+ } else if (action == 'reverse_charge') {
+ 	respond(200, sh_json(`/usr/bin/u60-ctl reverse-charge ${int(body.mode ?? 0, 10)}`));
+ } else if (action == 'charge_policy') {
++	if (body.limit != null) {
++		sh_json(`/usr/bin/u60-ctl charge-limit ${int(body.limit, 10)}`);
++	}
+ 	respond(200, sh_json(`/usr/bin/u60-ctl charge-policy ${int(body.policy ?? body.mode ?? 0, 10)}`));
++} else if (action == 'charge_limit') {
++	let enArg = (body.enable == null || body.enable) ? ' 1' : '';
++	respond(200, sh_json(`/usr/bin/u60-ctl charge-limit ${int(body.limit ?? 80, 10)}${enArg}`));
+ } else if (action == 'charge_suspend') {
+ 	respond(200, sh_json(`/usr/bin/u60-ctl charge-suspend ${body.enabled ? 1 : 0}`));
+ } else if (action == 'voice_status') {
+--- a/rootfs-overlay/www/luci-static/resources/view/u60/modem.js
++++ b/rootfs-overlay/www/luci-static/resources/view/u60/modem.js
+@@ -269,11 +269,14 @@
+ 		]);
+ 		var rcm = Number((p.rev_chg_mode != null ? p.rev_chg_mode : p.reverse_charge_mode) || 0);
+ 		var cpol = Number((p.chg_policy != null ? p.chg_policy : p.charge_policy) || 0);
++		var clim = Math.max(20, Math.min(95, Math.round(Number((p.chg_limit != null ? p.chg_limit : p.charge_limit) || 80))));
+ 		var directLbl = (cpol === 2)
+ 			? '旁路直供（USB 零电流直供电）'
+-			: ((cpol === 1 || Number(p.zte_customer_mode || 1) === 2)
+-				? '旁路直供（80% 久充保护）'
+-				: ((p.battery_pct != null && p.battery_pct >= 100) ? '已充满（USB 直供保电）' : '旁路直供（充电保护）'));
++			: ((cpol === 1)
++				? ('旁路直供（' + clim + '% 限充保护）')
++				: ((Number(p.zte_customer_mode || 1) === 2)
++					? '旁路直供（80% 久充保护）'
++					: ((p.battery_pct != null && p.battery_pct >= 100) ? '已充满（USB 直供保电）' : '旁路直供（充电保护）')));
+ 		var pModeMap = {
+ 			'otg': (rcm === 2) ? '18W 快充供电' : '反向供电 (OTG)',
+ 			'direct': directLbl,
+--- a/rootfs-overlay/www/u60/app.js
++++ b/rootfs-overlay/www/u60/app.js
+@@ -73,6 +73,8 @@
+   let revChgOptimisticUntil = 0;
+   let chgPolOptimistic = null;
+   let chgPolOptimisticUntil = 0;
++  let chgLimOptimistic = null;
++  let chgLimOptimisticUntil = 0;
+   let screenOptimistic = null;
+   let screenOptimisticUntil = 0;
+ 
+@@ -2922,7 +2924,7 @@
+     const wf = (state && state.wifi) || {};
+     const r2 = (wf.radios && wf.radios['2g']) || { enabled: true, ssid: 'Mwrt_U60Pro', key: '', channel: 11, htmode: 'EHT40', txpower: 30 };
+     const r5 = (wf.radios && wf.radios['5g']) || { enabled: true, ssid: 'Mwrt_U60Pro', key: '', channel: 36, htmode: 'EHT80', txpower: 30 };
+-    const r6 = (wf.radios && wf.radios['6g']) || { enabled: false, ssid: 'Mwrt_U60Pro_6G', key: '', channel: 37, htmode: 'EHT320', txpower: 30 };
++    const r6 = (wf.radios && wf.radios['6g']) || { enabled: false, ssid: 'Mwrt_U60Pro', key: '', channel: 37, htmode: 'EHT320', txpower: 30 };
+     const cc = wf.country_code || 'US';
+     const countryOpts = [
+       ['US', 'US · 美国 (6 GHz 320 MHz)'],
+@@ -4556,6 +4558,7 @@
+     const pct = (p.battery_pct != null) ? (p.battery_pct + '%') : '--%';
+     const rcm = Number((p.rev_chg_mode ?? p.reverse_charge_mode) || 0);
+     const cpol = Number((p.chg_policy ?? p.charge_policy) ?? ((p.chg_suspend ?? p.charge_suspend) ? 2 : 0));
++    const clim = Math.max(20, Math.min(95, Math.round(Number((p.chg_limit ?? p.charge_limit) || 80))));
+     const vStr = p.voltage_mv ? ((p.voltage_mv / 1000).toFixed(2) + 'V') : '--';
+     const curMa = Number(p.current_ma || 0);
+     const pwStr = Number(p.power_w || 0).toFixed(1) + 'W';
+@@ -4565,9 +4568,11 @@
+     if (p.mode === 'direct') {
+       const dTag = cpol === 2
+         ? '旁路直供 (0mA 停充)'
+-        : ((cpol === 1 || Number(p.zte_customer_mode || 1) === 2)
+-            ? '旁路直供 (80% 保护)'
+-            : (Number(p.battery_pct || 0) >= 100 ? '已充满直供' : '旁路直供'));
++        : (cpol === 1
++            ? `旁路直供 (${clim}% 保护)`
++            : (Number(p.zte_customer_mode || 1) === 2
++                ? '旁路直供 (80% 保护)'
++                : (Number(p.battery_pct || 0) >= 100 ? '已充满直供' : '旁路直供')));
+       return `${pct} · ${dTag} · ${vStr} · ${pwStr}`;
+     }
+     if (p.charging || p.mode === 'charging') {
+@@ -4585,6 +4590,7 @@
+     const scr = sys.screen || { brightness: 65, timeout_sec: 60, lock_enabled: false, dt2w: true, theme: 0 };
+     const rcm = Number((p.rev_chg_mode ?? p.reverse_charge_mode) || 0);
+     const cpol = Number((p.chg_policy ?? p.charge_policy) ?? ((p.chg_suspend ?? p.charge_suspend) ? 2 : 0));
++    const clim = Math.max(20, Math.min(95, Math.round(Number((p.chg_limit ?? p.charge_limit) || 80))));
+     const curTheme = Number(scr.theme || 0);
+     let prevTheme = curTheme;
+     const curMwPref = document.documentElement.getAttribute('data-mwrt-pref') || 'dawn';
+@@ -4623,18 +4629,32 @@
+       <section class="card">
+         <div class="row-between" style="margin-bottom:8px;">
+           <h3 class="sec-title" style="margin:0;">充电保护策略</h3>
+-          <span class="badge ${cpol === 2 ? 'b-amber' : (cpol === 1 ? 'b-green' : 'b-blue')}" id="cp-mode-badge">${cpol === 2 ? '旁路直供' : (cpol === 1 ? '80% 保护' : '100% 满充')}</span>
++          <span class="badge ${cpol === 2 ? 'b-amber' : (cpol === 1 ? 'b-green' : 'b-blue')}" id="cp-mode-badge">${cpol === 2 ? '旁路直供' : (cpol === 1 ? `${clim}% 保护` : '100% 满充')}</span>
+         </div>
+         <div class="seg-bar" style="margin-bottom:8px;">
+-          ${[[0, '100% 满充'], [1, '80% 保护'], [2, '旁路直供']].map(([v, l]) =>
++          ${[[0, '100% 满充'], [1, `${clim}% 保护`], [2, '旁路直供']].map(([v, l]) =>
+             `<button class="seg-btn ${cpol === v ? 'active' : ''} cp-mode-btn" data-cpol="${v}">${l}</button>`
+           ).join('')}
+         </div>
++        <div style="padding:10px 12px;margin-bottom:8px;border-radius:12px;background:rgba(15,23,42,0.4);border:1px solid rgba(148,163,184,0.14);">
++          <div class="row-between" style="margin-bottom:8px;">
++            <span style="font-size:12.5px;color:#cbd5e1;">充电上限调节（限充保护）</span>
++            <b style="font-size:13px;color:#34d399;" id="cp-lim-lbl">${clim}%</b>
++          </div>
++          <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap;">
++            ${[50, 60, 70, 80, 90].map(v =>
++              `<button class="btn-soft cp-lim-preset" data-lim="${v}" style="flex:1;min-width:44px;padding:6px 4px;font-size:12px;${clim === v ? 'border-color:rgba(52,211,153,0.65);background:rgba(16,185,129,0.2);color:#6ee7b7;' : ''}">${v}%</button>`
++            ).join('')}
++          </div>
++          <input id="cp-lim-range" type="range" min="20" max="95" step="1" value="${clim}" style="width:100%;">
++        </div>
+         <div class="muted" style="margin-bottom:14px;" id="cp-mode-desc">
+           ${cpol === 2
+             ? '启用硬件级零电流旁路直供，立即停止电池充放电并由 USB 直接供电'
+             : (cpol === 1
+-                ? '充至或回落至 80% 后自动切入 USB 旁路直供，兼顾续航与寿命'
++                ? (clim === 80
++                    ? '充至或回落至 80% 后自动切入 USB 旁路直供，兼顾续航与寿命'
++                    : `充至 ${clim}% 上限后自动切入 USB 0mA 旁路直供（降至 ${Math.max(18, clim - 2)}% 恢复充电），保护电池寿命`)
+                 : '充至 100% 满电并维持直供保电（已关闭原厂 16 小时自动降电）')}
+         </div>
+ 
+@@ -4819,38 +4839,65 @@
+         }
+       };
+     });
+-    const applyCpModeDom = (polVal) => {
++    const getCurLim = () => {
++      const rEl = document.getElementById('cp-lim-range');
++      const raw = rEl ? rEl.value : ((state && state.power && (state.power.chg_limit ?? state.power.charge_limit)) || clim || 80);
++      return Math.max(20, Math.min(95, Math.round(Number(raw || 80))));
++    };
++    const applyCpLimDom = (limVal) => {
++      const lVal = Math.max(20, Math.min(95, Math.round(Number(limVal || 80))));
++      const lbl = document.getElementById('cp-lim-lbl');
++      if (lbl) lbl.textContent = lVal + '%';
++      const rEl = document.getElementById('cp-lim-range');
++      if (rEl && Number(rEl.value) !== lVal) rEl.value = String(lVal);
++      document.querySelectorAll('.cp-lim-preset').forEach(b => {
++        const match = Number(b.dataset.lim) === lVal;
++        b.style.borderColor = match ? 'rgba(52,211,153,0.65)' : '';
++        b.style.background = match ? 'rgba(16,185,129,0.2)' : '';
++        b.style.color = match ? '#6ee7b7' : '';
++      });
++      const careBtn = document.querySelector('.cp-mode-btn[data-cpol="1"]');
++      if (careBtn) careBtn.textContent = `${lVal}% 保护`;
++    };
++    const applyCpModeDom = (polVal, limOverride) => {
++      const lVal = (limOverride != null) ? Math.max(20, Math.min(95, Math.round(Number(limOverride)))) : getCurLim();
++      applyCpLimDom(lVal);
+       document.querySelectorAll('.cp-mode-btn').forEach(b => {
+         b.classList.toggle('active', Number(b.dataset.cpol) === polVal);
+       });
+       const badgeEl = document.getElementById('cp-mode-badge');
+       if (badgeEl) {
+         badgeEl.className = 'badge ' + (polVal === 2 ? 'b-amber' : (polVal === 1 ? 'b-green' : 'b-blue'));
+-        badgeEl.textContent = polVal === 2 ? '旁路直供' : (polVal === 1 ? '80% 保护' : '100% 满充');
++        badgeEl.textContent = polVal === 2 ? '旁路直供' : (polVal === 1 ? `${lVal}% 保护` : '100% 满充');
+       }
+       const descEl = document.getElementById('cp-mode-desc');
+       if (descEl) {
+         descEl.textContent = polVal === 2
+           ? '启用硬件级零电流旁路直供，立即停止电池充放电并由 USB 直接供电'
+           : (polVal === 1
+-              ? '充至或回落至 80% 后自动切入 USB 旁路直供，兼顾续航与寿命'
++              ? (lVal === 80
++                  ? '充至或回落至 80% 后自动切入 USB 旁路直供，兼顾续航与寿命'
++                  : `充至 ${lVal}% 上限后自动切入 USB 0mA 旁路直供（降至 ${Math.max(18, lVal - 2)}% 恢复充电），保护电池寿命`)
+               : '充至 100% 满电并维持直供保电（已关闭原厂 16 小时自动降电）');
+       }
+     };
+     document.querySelectorAll('.cp-mode-btn').forEach(btn => {
+       btn.onclick = async () => {
+         const policy = Number(btn.dataset.cpol);
++        const curLim = getCurLim();
+         const curP = (state && state.power) || {};
+         const prevPol = Number((curP.chg_policy ?? curP.charge_policy) ?? ((curP.chg_suspend ?? curP.charge_suspend) ? 2 : 0));
+-        applyCpModeDom(policy);
++        applyCpModeDom(policy, curLim);
+         document.querySelectorAll('.cp-mode-btn').forEach(b => { b.disabled = true; });
+         try {
+-          const r = await api('charge_policy', { policy });
++          const r = await api('charge_policy', { policy, limit: curLim });
+           if (r && r.ok !== false) {
+             if (state) {
+               if (!state.power) state.power = {};
+               state.power.chg_policy = policy;
+               state.power.charge_policy = policy;
++              state.power.chg_limit = curLim;
++              state.power.charge_limit = curLim;
+               state.power.chg_suspend = (policy === 2);
+               state.power.charge_suspend = (policy === 2);
+               if (policy === 2 && state.power.usb_online && !state.power.otg_out) {
+@@ -4861,23 +4908,74 @@
+             }
+             chgPolOptimistic = policy;
+             chgPolOptimisticUntil = Date.now() + 2800;
++            chgLimOptimistic = curLim;
++            chgLimOptimisticUntil = Date.now() + 2800;
+             updateHeader(state);
+             const liveEl = document.getElementById('sys-pwr-live');
+             if (liveEl && state && state.power) liveEl.textContent = fmtSysPowerLive(state.power);
+-            toast(policy === 2 ? '已开启硬件旁路直供（停止电池充电）' : (policy === 1 ? '已启用 80% 充电保护' : '已切换至 100% 标准满充'));
++            toast(policy === 2 ? '已开启硬件旁路直供（停止电池充电）' : (policy === 1 ? `已启用 ${curLim}% 充电保护` : '已切换至 100% 标准满充'));
+             setTimeout(() => pollStatus(false), 1800);
+           } else {
+-            applyCpModeDom(prevPol);
++            applyCpModeDom(prevPol, curLim);
+             toast((r && r.error) || '切换充电策略失败', true);
+           }
+         } catch (e) {
+-          applyCpModeDom(prevPol);
++          applyCpModeDom(prevPol, curLim);
+           if (!e || e.message !== 'AUTH') toast('切换充电策略失败', true);
+         } finally {
+           document.querySelectorAll('.cp-mode-btn').forEach(b => { b.disabled = false; });
+         }
+       };
+     });
++    const commitChargeLimit = async (nextLim) => {
++      const lim = Math.max(20, Math.min(95, Math.round(Number(nextLim || 80))));
++      const curP = (state && state.power) || {};
++      const prevPol = Number((curP.chg_policy ?? curP.charge_policy) ?? ((curP.chg_suspend ?? curP.charge_suspend) ? 2 : 0));
++      const prevLim = Math.max(20, Math.min(95, Math.round(Number((curP.chg_limit ?? curP.charge_limit) || 80))));
++      applyCpModeDom(1, lim);
++      try {
++        const r = await api('charge_limit', { limit: lim, enable: true });
++        if (r && r.ok !== false) {
++          if (state) {
++            if (!state.power) state.power = {};
++            state.power.chg_policy = 1;
++            state.power.charge_policy = 1;
++            state.power.chg_limit = lim;
++            state.power.charge_limit = lim;
++            state.power.chg_suspend = false;
++            state.power.charge_suspend = false;
++            if (state.power.usb_online && !state.power.otg_out && Number(state.power.battery_pct || 0) >= lim) {
++              state.power.charging = false;
++              state.power.mode = 'direct';
++              state.power.current_ma = 0;
++            }
++          }
++          chgPolOptimistic = 1;
++          chgPolOptimisticUntil = Date.now() + 2800;
++          chgLimOptimistic = lim;
++          chgLimOptimisticUntil = Date.now() + 2800;
++          updateHeader(state);
++          const liveEl = document.getElementById('sys-pwr-live');
++          if (liveEl && state && state.power) liveEl.textContent = fmtSysPowerLive(state.power);
++          toast(`已启用 ${lim}% 充电上限保护`);
++          setTimeout(() => pollStatus(false), 1800);
++        } else {
++          applyCpModeDom(prevPol, prevLim);
++          toast((r && r.error) || '设置充电上限失败', true);
++        }
++      } catch (e) {
++        applyCpModeDom(prevPol, prevLim);
++        if (!e || e.message !== 'AUTH') toast('设置充电上限失败', true);
++      }
++    };
++    const cpLimRangeEl = document.getElementById('cp-lim-range');
++    if (cpLimRangeEl) {
++      cpLimRangeEl.oninput = () => applyCpLimDom(cpLimRangeEl.value);
++      cpLimRangeEl.onchange = () => commitChargeLimit(cpLimRangeEl.value);
++    }
++    document.querySelectorAll('.cp-lim-preset').forEach(btn => {
++      btn.onclick = () => commitChargeLimit(btn.dataset.lim);
++    });
+ 
+     const brEl = document.getElementById('sc-br');
+     brEl.oninput = () => { document.getElementById('sc-br-lbl').textContent = brEl.value + '%'; };
+@@ -5115,6 +5213,10 @@
+           st.power.mode = 'direct';
+         }
+       }
++      if (now < chgLimOptimisticUntil && chgLimOptimistic != null && st.power) {
++        st.power.chg_limit = chgLimOptimistic;
++        st.power.charge_limit = chgLimOptimistic;
++      }
+       if (now < screenOptimisticUntil && screenOptimistic != null && st.system) {
+         st.system.screen = Object.assign({}, st.system.screen || {}, screenOptimistic);
+       }
