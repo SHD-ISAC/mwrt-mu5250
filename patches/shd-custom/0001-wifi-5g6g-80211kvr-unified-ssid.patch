@@ -1,0 +1,326 @@
+--- a/boot-dual-slot/u60-install.sh.in
++++ b/boot-dual-slot/u60-install.sh.in
+@@ -491,30 +491,37 @@
+ 	SSID_SHOW="$(chroot "$NEW_ROOT" /sbin/uci -q get u60_wifi.radio_5g.ssid 2>/dev/null || echo 已保留原有配置)"
+ 	ok "已无损继承现有配置、密码与 SSH 主机密钥。"
+ else
+-	ST_SSID_2G="$(stock_uci_get wireless.main_2g.ssid)"
+-	ST_SSID_5G="$(stock_uci_get wireless.main_5g.ssid)"
+-	ST_KEY_2G="$(stock_uci_get wireless.main_2g.key)"
+-	[ -n "$ST_KEY_2G" ] || ST_KEY_2G="$(stock_uci_get wireless.main_2g.key_factory)"
+-	ST_KEY_5G="$(stock_uci_get wireless.main_5g.key)"
+-	[ -n "$ST_KEY_5G" ] || ST_KEY_5G="$(stock_uci_get wireless.main_5g.key_factory)"
+-	[ -n "$ST_KEY_5G" ] || ST_KEY_5G="$ST_KEY_2G"
+-	ST_CC="$(stock_uci_get wireless.wifi0.country)"
++	# 三个频段共用原厂 5 GHz 热点的完整名称和密码（回退 2.4 GHz，再回退 Mwrt_U60Pro）。
++	SSID_SHOW="Mwrt_U60Pro"
++	for source in wireless.main_5g.ssid wireless.main_2g.ssid; do
++		candidate="$(stock_uci_get "$source")"
++		case "$candidate" in
++			''|*[[:cntrl:]]*) continue ;;
++		esac
++		# SSID 最长 32 字节，中文等多字节字符也按字节计数。
++		[ "$(printf '%s' "$candidate" | wc -c)" -le 32 ] || continue
++		SSID_SHOW="$candidate"
++		break
++	done
+ 
+-	[ -n "$ST_SSID_2G" ] || ST_SSID_2G="Mwrt_U60Pro"
+-	[ -n "$ST_SSID_5G" ] || ST_SSID_5G="$ST_SSID_2G"
+-	[ -n "$ST_KEY_2G" ]  || ST_KEY_2G="12345678"
+-	[ -n "$ST_KEY_5G" ]  || ST_KEY_5G="$ST_KEY_2G"
+-	[ -n "$ST_CC" ]      || ST_CC="CN"
+-	SSID_SHOW="$ST_SSID_5G"
+-	ST_SSID_6G="${ST_SSID_5G}_6G"
+-
+-	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.global.country_code="$ST_CC"
+-	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_2g.ssid="$ST_SSID_2G"
+-	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_2g.key="$ST_KEY_2G"
+-	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_5g.ssid="$ST_SSID_5G"
+-	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_5g.key="$ST_KEY_5G"
+-	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_6g.ssid="$ST_SSID_6G"
+-	chroot "$NEW_ROOT" /sbin/uci set u60_wifi.radio_6g.key="$ST_KEY_5G"
++	ST_KEY=""
++	for source in main_5g.key main_5g.key_factory main_2g.key main_2g.key_factory; do
++		candidate="$(stock_uci_get "wireless.$source")"
++		if [ "${#candidate}" -ge 8 ] && [ "${#candidate}" -le 63 ]; then
++			ST_KEY="$candidate"
++			break
++		fi
++	done
++	if [ -z "$ST_KEY" ]; then
++		ST_KEY="$(cat /proc/sys/kernel/random/uuid)"
++		warn "未找到可用的原厂无线密码，已生成随机密码，可在设备屏幕扫码连接。"
++	fi
++	ST_CC="$(stock_uci_get wireless.wifi0.country)"
++	chroot "$NEW_ROOT" /sbin/uci set "u60_wifi.global.country_code=${ST_CC:-CN}"
++	for band in 2g 5g 6g; do
++		chroot "$NEW_ROOT" /sbin/uci set "u60_wifi.radio_$band.ssid=$SSID_SHOW"
++		chroot "$NEW_ROOT" /sbin/uci set "u60_wifi.radio_$band.key=$ST_KEY"
++	done
+ 	chroot "$NEW_ROOT" /sbin/uci commit u60_wifi
+ 
+ 	awk -v mac="$MAC_2G" '
+@@ -542,7 +549,7 @@
+ 			printf '%s\n%s\n' "$ADMIN_PASS" "$ADMIN_PASS" | chroot "$NEW_ROOT" /bin/passwd -a md5 admin >/dev/null 2>&1 || :
+ 		fi
+ 	fi
+-	ok "已自动同步原厂 Wi-Fi ($SSID_SHOW) 与机身唯一 MAC ($MAC_2G)。"
++	ok "已设置三频 Wi-Fi ($SSID_SHOW) 并继承本机 MAC ($MAC_2G)。"
+ fi
+ 
+ # 确保 mwrt.me 默认指向当前本机 LAN IP (默认 192.168.0.1)
+--- a/rootfs-overlay/etc/config/u60_wifi
++++ b/rootfs-overlay/etc/config/u60_wifi
+@@ -1,12 +1,15 @@
+ config global 'global'
+ 	option country_code 'CN'
+-	option prefer_pair '2g_5g'
++	option prefer_pair '5g_6g'
+ 	option mlo '0'
+ 	option idle_off_min '10'
+ 
+ config radio 'radio_2g'
+-	option enabled '1'
++	option enabled '0'
+ 	option ssid 'Mwrt_U60Pro'
++	option ieee80211k '1'
++	option bss_transition '1'
++	option ieee80211r '1'
+ 	option key '12345678'
+ 	option encryption 'sae-mixed'
+ 	option channel '11'
+@@ -17,6 +20,9 @@
+ config radio 'radio_5g'
+ 	option enabled '1'
+ 	option ssid 'Mwrt_U60Pro'
++	option ieee80211k '1'
++	option bss_transition '1'
++	option ieee80211r '1'
+ 	option key '12345678'
+ 	option encryption 'sae-mixed'
+ 	option channel '36'
+@@ -25,8 +31,11 @@
+ 	option hidden '0'
+ 
+ config radio 'radio_6g'
+-	option enabled '0'
+-	option ssid 'Mwrt_U60Pro_6G'
++	option enabled '1'
++	option ssid 'Mwrt_U60Pro'
++	option ieee80211k '1'
++	option bss_transition '1'
++	option ieee80211r '1'
+ 	option key '12345678'
+ 	option encryption 'sae'
+ 	option channel '37'
+--- a/rootfs-overlay/usr/sbin/u60-wifi-mgr
++++ b/rootfs-overlay/usr/sbin/u60-wifi-mgr
+@@ -5,6 +5,7 @@
+ 
+ import * as fs from 'fs';
+ import * as uci from 'uci';
++import { md5, sha256 } from 'digest';
+ 
+ const HAPD_DIR   = '/var/run/hostapd-u60';
+ const QR_TXT     = '/tmp/u60-wifi-qr.txt';
+@@ -470,6 +471,9 @@
+ 			'2g': {
+ 				enabled: (r2.enabled ?? '1') == '1',
+ 				ssid: r2.ssid || 'Mwrt_U60Pro',
++				ieee80211k: (r2.ieee80211k ?? '1') == '1',
++				bss_transition: (r2.bss_transition ?? '1') == '1',
++				ieee80211r: (r2.ieee80211r ?? '1') == '1',
+ 				key: r2.key || '12345678',
+ 				encryption: r2.encryption || 'sae-mixed',
+ 				channel: normalize_2g_channel(r2.channel || 11, cc_val),
+@@ -480,6 +484,9 @@
+ 			'5g': {
+ 				enabled: (r5.enabled ?? '1') == '1',
+ 				ssid: r5.ssid || 'Mwrt_U60Pro',
++				ieee80211k: (r5.ieee80211k ?? '1') == '1',
++				bss_transition: (r5.bss_transition ?? '1') == '1',
++				ieee80211r: (r5.ieee80211r ?? '1') == '1',
+ 				key: r5.key || '12345678',
+ 				encryption: r5.encryption || 'sae-mixed',
+ 				channel: normalize_5g_channel(r5.channel || 36, r5.htmode || 'EHT80'),
+@@ -489,7 +496,10 @@
+ 			},
+ 			'6g': {
+ 				enabled: (r6.enabled ?? '0') == '1',
+-				ssid: r6.ssid || 'Mwrt_U60Pro_6G',
++				ssid: r6.ssid || 'Mwrt_U60Pro',
++				ieee80211k: (r6.ieee80211k ?? '1') == '1',
++				bss_transition: (r6.bss_transition ?? '1') == '1',
++				ieee80211r: (r6.ieee80211r ?? '1') == '1',
+ 				key: r6.key || '12345678',
+ 				encryption: 'sae', // IEEE 802.11ax/be mandates WPA3-SAE + PMF on 6 GHz
+ 				channel: normalize_6g_psc_channel(r6.channel || 37, cc_val),
+@@ -502,7 +512,28 @@
+ 	};
+ }
+ 
+-function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on, mlo_opts) {
++function ft_context() {
++	const vendor = '/proc/1/root/usr/sbin/hostapd';
++	const loader = '/proc/1/root/lib/ld-musl-aarch64.so.1';
++	let hostapd_cmd = (fs.access(vendor) && fs.access(loader))
++		? `${loader} --library-path /proc/1/root/usr/lib:/proc/1/root/lib ${vendor}`
++		: '/usr/sbin/hostapd';
++	if (sh_rc(hostapd_cmd + ' -v11r') != 0 && sh_rc(hostapd_cmd + ' -vsae') == 0) {
++		sh_rc("logger -t u60-wifi 'hostapd reports no 802.11r support, starting without FT'");
++		return null;
++	}
++	let bytes = fs.readfile('/dev/urandom', 32);
++	if (length(bytes) != 32) {
++		sh_rc("logger -t u60-wifi 'Cannot create FT keys, starting without FT'");
++		return null;
++	}
++	let seed = hex_encode_str(bytes);
++	let mac = trim(fs.readfile('/sys/class/net/wlan0/address') || '');
++	let id = mac ? replace(mac, ':', '') : substr(sha256(seed), 0, 12);
++	return { id, seed };
++}
++
++function build_hapd_conf(iface, band, r, country, colocated, hbs_5g_6g, rep_on, mlo_opts, ft_ctx) {
+ 	let safe_ssid = replace('' + (r.ssid || 'Mwrt_U60Pro'), /[\r\n]+/g, '');
+ 	let safe_key  = replace('' + (r.key || '12345678'), /[\r\n]+/g, '');
+ 	let is_ml = !fs.access('/sys/module/wlan');
+@@ -526,8 +557,11 @@
+ 		`dtim_period=1`,
+ 		`send_probe_response=${is_ml ? 1 : 0}`,
+ 		`owe_ptk_workaround=1`,
+-		`auth_algs=1`,
+-		`bss_transition=1`);
++		`auth_algs=1`);
++	if (r.ieee80211k)
++		push(lines, 'rrm_neighbor_report=1', 'rrm_beacon_report=1');
++	if (r.bss_transition)
++		push(lines, 'bss_transition=1');
+ 
+ 	if (band == '2g') {
+ 		let ch2 = normalize_2g_channel(r.channel || 11, country);
+@@ -657,12 +691,27 @@
+ 	}
+ 
+ 	let enc = (band == '6g' || (mlo_opts && mlo_opts.force_sae)) ? 'sae' : (r.encryption || 'sae-mixed');
++	// Keep 802.11r (FT) scoped to non-MLO mode to avoid ath12k MLO + FT-SAE incompatibilities.
++	let ft = r.ieee80211r && enc != 'none' && ft_ctx != null && !mlo_opts;
++	if (ft) {
++		let domain = substr(md5(safe_ssid + '\n'), 0, 4);
++		push(lines, `mobility_domain=${domain}`, `nas_identifier=${ft_ctx.id}-${band}`,
++			'ft_over_ds=0', 'reassociation_deadline=20000');
++		if (enc == 'psk2') {
++			push(lines, 'ft_psk_generate_local=1');
++		} else {
++			let kh_key = sha256(ft_ctx.seed + '\n' + safe_ssid + '\n' + safe_key);
++			push(lines, 'ft_psk_generate_local=0',
++				`r0kh=ff:ff:ff:ff:ff:ff * ${kh_key}`,
++				`r1kh=00:00:00:00:00:00 00:00:00:00:00:00 ${kh_key}`);
++		}
++	}
+ 	if (enc == 'none' && band != '6g') {
+ 		push(lines, 'wpa=0', 'beacon_prot=0');
+ 	} else if (enc == 'sae') {
+ 		push(lines,
+ 			'wpa=2',
+-			'wpa_key_mgmt=SAE',
++			ft ? 'wpa_key_mgmt=SAE FT-SAE' : 'wpa_key_mgmt=SAE',
+ 			'wpa_pairwise=CCMP',
+ 			'rsn_pairwise=CCMP',
+ 			'ieee80211w=2',
+@@ -672,7 +721,7 @@
+ 	} else if (enc == 'psk2') {
+ 		push(lines,
+ 			'wpa=2',
+-			'wpa_key_mgmt=WPA-PSK',
++			ft ? 'wpa_key_mgmt=WPA-PSK FT-PSK' : 'wpa_key_mgmt=WPA-PSK',
+ 			'wpa_pairwise=CCMP',
+ 			'rsn_pairwise=CCMP',
+ 			'ieee80211w=0',
+@@ -683,7 +732,7 @@
+ 		// so Apple iPhone iOS 17/18/26 Wi-Fi 6/7 association & 4-way handshake succeed reliably!
+ 		push(lines,
+ 			'wpa=2',
+-			'wpa_key_mgmt=WPA-PSK SAE',
++			ft ? 'wpa_key_mgmt=WPA-PSK SAE FT-PSK FT-SAE' : 'wpa_key_mgmt=WPA-PSK SAE',
+ 			'wpa_pairwise=CCMP',
+ 			'rsn_pairwise=CCMP',
+ 			'ieee80211w=1',
+@@ -1395,7 +1444,8 @@
+ 
+ function generate_runtime_configs() {
+ 	let cfg = load_cfg();
+-	fs.mkdir(HAPD_DIR);
++	fs.mkdir(HAPD_DIR, 0o700);
++	fs.chmod(HAPD_DIR, 0o700);
+ 	sh_rc(`rm -f ${HAPD_DIR}/*.conf ${HAPD_DIR}/*.meta`);
+ 
+ 	let rep_on = (cfg.repeater.enabled && length(cfg.repeater.ssid) > 0);
+@@ -1494,12 +1544,20 @@
+ 			ctrl_iface: 'wlan2_link1'
+ 		}));
+ 	} else {
++		let ft_ctx = null;
++		for (let band in active_bands) {
++			let r = cfg.radios[band];
++			if (r.ieee80211r && r.encryption != 'none') {
++				ft_ctx = ft_context();
++				break;
++			}
++		}
+ 		if (slot0) {
+-			fs.writefile(`${HAPD_DIR}/wlan0.conf`, build_hapd_conf('wlan0', slot0, cfg.radios[slot0], cfg.country_code, dual_radio, hbs_5g_6g, rep_on, null));
++			fs.writefile(`${HAPD_DIR}/wlan0.conf`, build_hapd_conf('wlan0', slot0, cfg.radios[slot0], cfg.country_code, dual_radio, hbs_5g_6g, rep_on, null, ft_ctx));
+ 			fs.writefile(`${HAPD_DIR}/wlan0.meta`, sprintf('%J\n', { band: slot0, txpower: cfg.radios[slot0].txpower, country: cfg.country_code }));
+ 		}
+ 		if (slot2) {
+-			fs.writefile(`${HAPD_DIR}/wlan2.conf`, build_hapd_conf('wlan2', slot2, cfg.radios[slot2], cfg.country_code, dual_radio, hbs_5g_6g, rep_on, null));
++			fs.writefile(`${HAPD_DIR}/wlan2.conf`, build_hapd_conf('wlan2', slot2, cfg.radios[slot2], cfg.country_code, dual_radio, hbs_5g_6g, rep_on, null, ft_ctx));
+ 			fs.writefile(`${HAPD_DIR}/wlan2.meta`, sprintf('%J\n', { band: slot2, txpower: cfg.radios[slot2].txpower, country: cfg.country_code }));
+ 		}
+ 	}
+@@ -2698,6 +2756,10 @@
+ 			if (r.txpower) ctx.set('u60_wifi', sec, 'txpower', '' + clamp_txpower(r.txpower));
+ 			if (r.pwr_type != null) ctx.set('u60_wifi', sec, 'pwr_type', '' + int(r.pwr_type, 10));
+ 			if (r.hidden != null) ctx.set('u60_wifi', sec, 'hidden', r.hidden ? '1' : '0');
++			for (let opt in ['ieee80211k', 'bss_transition', 'ieee80211r']) {
++				if (r[opt] != null)
++					ctx.set('u60_wifi', sec, opt, (r[opt] === true || r[opt] == '1') ? '1' : '0');
++			}
+ 		}
+ 	}
+ 
+--- a/rootfs-overlay/www/luci-static/resources/view/u60/wifi.js
++++ b/rootfs-overlay/www/luci-static/resources/view/u60/wifi.js
+@@ -378,7 +378,19 @@
+ 						'style': 'width:100%;',
+ 						'value': String(r.txpower || 30)
+ 					})
+-				])
++				]),
++				E('div', { 'style': 'grid-column:1 / -1;display:flex;flex-wrap:wrap;gap:8px 20px;' }, [
++					[ 'ieee80211k', '802.11k 邻居与信标报告' ],
++					[ 'bss_transition', '802.11v BSS 切换' ],
++					[ 'ieee80211r', '802.11r 快速漫游（非 MLO 加密热点）' ]
++				].map(function(opt) {
++					return E('label', { 'style': 'display:flex;align-items:center;gap:6px;' }, [
++						E('input', {
++							'id': 'u60-wf-' + opt[0] + '-' + bandKey, 'type': 'checkbox',
++							'checked': r[opt[0]] !== false ? '' : null
++						}), opt[1]
++					]);
++				}))
+ 			])
+ 		]);
+ 	},
+@@ -640,6 +652,9 @@
+ 							ssid: ssid,
+ 							key: key,
+ 							encryption: enc,
++							ieee80211k: document.getElementById('u60-wf-ieee80211k-' + b).checked,
++							bss_transition: document.getElementById('u60-wf-bss_transition-' + b).checked,
++							ieee80211r: document.getElementById('u60-wf-ieee80211r-' + b).checked,
+ 							channel: Number(document.getElementById('u60-wf-ch-' + b).value),
+ 							htmode: document.getElementById('u60-wf-bw-' + b).value,
+ 							txpower: txpVal
